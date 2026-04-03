@@ -170,13 +170,15 @@ def render_map_layer(theme, point, dist, width, height):
     xlim = ax.get_xlim()
     ylim = ax.get_ylim()
 
-    # Render to image
+    # Render to image — use exact figure bounds (no tight crop) to avoid edge artifacts
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=200, facecolor=theme["bg"],
-                bbox_inches="tight", pad_inches=0.05)
+                bbox_inches="tight", pad_inches=0)
     buf.seek(0)
-    map_image = Image.open(buf).convert("RGBA")
+    # Load as RGB (not RGBA) to guarantee no transparent edge pixels
+    map_image = Image.open(buf).convert("RGB")
     map_image = map_image.resize((REEL_WIDTH, REEL_HEIGHT), Image.LANCZOS)
+    map_image = map_image.convert("RGBA")
     plt.close(fig)
 
     return map_image, crop_xlim, crop_ylim, xlim, ylim, crs
@@ -206,7 +208,7 @@ def render_dots_overlay(month_data, venue_projected, venue_color, min_size, max_
 
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
-                bbox_inches="tight", pad_inches=0.05)
+                bbox_inches="tight", pad_inches=0, transparent=True)
     buf.seek(0)
     overlay = Image.open(buf).convert("RGBA")
     overlay = overlay.resize((REEL_WIDTH, REEL_HEIGHT), Image.LANCZOS)
@@ -270,7 +272,7 @@ def render_text_overlay(theme, display_city, label, stats_text, width, height, f
 
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
-                bbox_inches="tight", pad_inches=0.05, transparent=True)
+                bbox_inches="tight", pad_inches=0, transparent=True)
     buf.seek(0)
     img = Image.open(buf).convert("RGBA")
     img = img.resize((REEL_WIDTH, REEL_HEIGHT), Image.LANCZOS)
@@ -299,10 +301,31 @@ def apply_zoom_rotate(image, angle_deg, zoom, center_nx, center_ny, bg_color):
     cx = center_nx * w
     cy = center_ny * h
 
+    if isinstance(bg_color, str):
+        bg_rgb = tuple(int(bg_color.lstrip("#")[i:i+2], 16) for i in (0, 2, 4))
+    else:
+        bg_rgb = bg_color[:3]
+
+    # Flatten to RGB to avoid alpha anti-aliasing artifacts
+    flat = Image.new("RGB", image.size, bg_rgb)
+    flat.paste(image, mask=image.split()[3] if image.mode == "RGBA" else None)
+
+    # Add bleed margin so rotated edges never appear in the final crop.
+    # At 90° rotation the diagonal is ~sqrt(2) times the side, so we need
+    # enough margin that the crop window never hits the original edge.
+    bleed = int(max(w, h) * 0.5)
+    padded_w = w + 2 * bleed
+    padded_h = h + 2 * bleed
+    padded = Image.new("RGB", (padded_w, padded_h), bg_rgb)
+    padded.paste(flat, (bleed, bleed))
+    # Adjust center for the bleed offset
+    cx += bleed
+    cy += bleed
+
     # Scale up the image by the zoom factor
-    scaled_w = int(w * zoom)
-    scaled_h = int(h * zoom)
-    scaled = image.resize((scaled_w, scaled_h), Image.LANCZOS)
+    scaled_w = int(padded_w * zoom)
+    scaled_h = int(padded_h * zoom)
+    scaled = padded.resize((scaled_w, scaled_h), Image.LANCZOS)
 
     # The center point in scaled space
     scaled_cx = cx * zoom
@@ -310,7 +333,7 @@ def apply_zoom_rotate(image, angle_deg, zoom, center_nx, center_ny, bg_color):
 
     # Rotate around the scaled center
     rotated = scaled.rotate(angle_deg, resample=Image.BICUBIC, expand=True,
-                            center=(scaled_cx, scaled_cy), fillcolor=bg_color)
+                            center=(scaled_cx, scaled_cy), fillcolor=bg_rgb)
 
     # Calculate where our center ended up after rotation with expand
     rot_w, rot_h = rotated.size
@@ -326,25 +349,14 @@ def apply_zoom_rotate(image, angle_deg, zoom, center_nx, center_ny, bg_color):
     crop_cx = img_cx * (1 - t) + final_cx * t
     crop_cy = img_cy * (1 - t) + final_cy * t
 
-    # Crop the target-sized region
-    left = crop_cx - w / 2
-    top = crop_cy - h / 2
+    # Crop the target-sized region — bleed guarantees we never hit the edge
+    left = int(crop_cx - w / 2)
+    top = int(crop_cy - h / 2)
     right = left + w
     bottom = top + h
 
-    # Pad if needed (when crop extends beyond rotated image)
-    pad_left = max(0, -left)
-    pad_top = max(0, -top)
-    left = max(0, left)
-    top = max(0, top)
-    right = min(rot_w, right)
-    bottom = min(rot_h, bottom)
-
-    cropped = rotated.crop((int(left), int(top), int(right), int(bottom)))
-
-    # Create output with background color and paste cropped region
-    result = Image.new("RGBA", (w, h), bg_color)
-    result.paste(cropped, (int(pad_left), int(pad_top)))
+    cropped = rotated.crop((left, top, right, bottom))
+    result = cropped.convert("RGBA")
 
     return result
 
