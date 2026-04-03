@@ -215,8 +215,12 @@ def render_dots_overlay(month_data, venue_projected, venue_color, min_size, max_
     return overlay, venues_in_bounds
 
 
-def render_text_overlay(theme, display_city, label, stats_text, width, height, fonts):
-    """Render text + gradients as a transparent overlay at target resolution."""
+def render_text_overlay(theme, display_city, label, stats_text, width, height, fonts,
+                        city_alpha=1.0):
+    """Render text + gradients as a transparent overlay at target resolution.
+    city_alpha: 0.0-1.0 controls city name and divider visibility (for fade-in).
+    All text uses venue color for consistency with dots.
+    """
     fig, ax = plt.subplots(figsize=(width, height))
     fig.patch.set_alpha(0)
     ax.set_facecolor("none")
@@ -231,6 +235,7 @@ def render_text_overlay(theme, display_city, label, stats_text, width, height, f
 
     scale_factor = min(height, width) / 12.0
     active_fonts = fonts or FONTS
+    text_color = theme.get("venue", theme["text"])
 
     if is_latin_script(display_city):
         spaced_city = "  ".join(list(display_city.upper()))
@@ -244,21 +249,24 @@ def render_text_overlay(theme, display_city, label, stats_text, width, height, f
 
     if active_fonts:
         font_main = FontProperties(fname=active_fonts["bold"], size=base_main)
-        font_label = FontProperties(fname=active_fonts["bold"], size=18 * scale_factor)
-        font_stats = FontProperties(fname=active_fonts["regular"], size=14 * scale_factor)
+        font_label = FontProperties(fname=active_fonts["bold"], size=26 * scale_factor)
+        font_stats = FontProperties(fname=active_fonts["regular"], size=22 * scale_factor)
     else:
         font_main = FontProperties(family="monospace", weight="bold", size=base_main)
-        font_label = FontProperties(family="monospace", weight="bold", size=18 * scale_factor)
-        font_stats = FontProperties(family="monospace", size=14 * scale_factor)
+        font_label = FontProperties(family="monospace", weight="bold", size=26 * scale_factor)
+        font_stats = FontProperties(family="monospace", size=22 * scale_factor)
 
-    ax.text(0.5, 0.14, spaced_city, transform=ax.transAxes,
-            color=theme["text"], ha="center", fontproperties=font_main, zorder=11)
-    ax.plot([0.4, 0.6], [0.125, 0.125], transform=ax.transAxes,
-            color=theme["text"], linewidth=1 * scale_factor, zorder=11)
+    # City name and divider fade in with city_alpha
+    if city_alpha > 0.01:
+        ax.text(0.5, 0.14, spaced_city, transform=ax.transAxes,
+                color=text_color, alpha=city_alpha, ha="center",
+                fontproperties=font_main, zorder=11)
+        ax.plot([0.4, 0.6], [0.125, 0.125], transform=ax.transAxes,
+                color=text_color, linewidth=1 * scale_factor, alpha=city_alpha, zorder=11)
     ax.text(0.5, 0.10, label, transform=ax.transAxes,
-            color=theme["text"], ha="center", fontproperties=font_label, zorder=11)
+            color=text_color, ha="center", fontproperties=font_label, zorder=11)
     ax.text(0.5, 0.07, stats_text, transform=ax.transAxes,
-            color=theme["text"], alpha=0.7, ha="center", fontproperties=font_stats, zorder=11)
+            color=text_color, alpha=0.85, ha="center", fontproperties=font_stats, zorder=11)
 
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
@@ -382,7 +390,8 @@ def main():
     parser.add_argument("--hold", type=int, default=2, help="Seconds to hold full view (default: 2)")
     parser.add_argument("--start-zoom", type=float, default=3.0, help="Initial zoom factor (default: 3.0)")
     parser.add_argument("--forward-duration", type=float, default=15.0, help="Forward phase duration in seconds (default: 15)")
-    parser.add_argument("--reverse-duration", type=float, default=10.0, help="Reverse phase duration in seconds (default: 10)")
+    parser.add_argument("--reverse-duration", type=float, default=5.0, help="Reverse phase duration in seconds (default: 5)")
+    parser.add_argument("--fade-out", type=float, default=1.0, help="Fade to black at end in seconds (default: 1)")
     parser.add_argument("--font-family", type=str, help="Google Fonts family name")
     args = parser.parse_args()
 
@@ -452,9 +461,10 @@ def main():
     n_forward = int(args.fps * args.forward_duration)
     n_hold = int(args.fps * args.hold)
     n_reverse = int(args.fps * args.reverse_duration)
-    total_frames = n_forward + n_hold + n_reverse
+    n_fadeout = int(args.fps * args.fade_out)
+    total_frames = n_forward + n_hold + n_reverse + n_fadeout
     n_months = len(months)
-    print(f"Generating {total_frames} frames ({n_forward} forward + {n_hold} hold + {n_reverse} reverse)...")
+    print(f"Generating {total_frames} frames ({n_forward} forward + {n_hold} hold + {n_reverse} reverse + {n_fadeout} fade-out)...")
 
     # Pre-render dot overlays for each month (reused across interpolated frames)
     print("  Pre-rendering dot overlays...")
@@ -480,6 +490,9 @@ def main():
         angle = 90.0 * (1.0 - t)  # 90° → 0°
         zoom = args.start_zoom + (1.0 - args.start_zoom) * t  # 3x → 1x
 
+        # City name fades in: invisible at start, fully opaque at last forward frame
+        city_alpha = ease_in_out(i / max(n_forward - 1, 1))
+
         # Data: map frame index to month index
         month_idx = min(int(t * n_months), n_months - 1)
 
@@ -495,14 +508,15 @@ def main():
         label, total, venues_in_bounds = dot_meta[month_idx]
         stats_text = f"{total:,} checkins  ·  {venues_in_bounds:,} places"
         text_overlay = render_text_overlay(theme, args.city, label, stats_text,
-                                           width, height, custom_fonts)
+                                           width, height, custom_fonts,
+                                           city_alpha=city_alpha)
 
         map_frame = map_frame.convert("RGBA")
         final = Image.alpha_composite(map_frame, text_overlay)
         frames.append(final.convert("RGB"))
 
         if (i + 1) % 30 == 0 or i == n_forward - 1:
-            print(f"  Forward {i+1}/{n_forward} ({label}, {angle:.1f}°, {zoom:.1f}x)")
+            print(f"  Forward {i+1}/{n_forward} ({label}, {angle:.1f}°, {zoom:.1f}x, city:{city_alpha:.2f})")
 
     # === PHASE 2: Hold ===
     hold_frame = frames[-1]
@@ -535,6 +549,20 @@ def main():
 
         if (i + 1) % 30 == 0 or i == n_reverse - 1:
             print(f"  Reverse {i+1}/{n_reverse} ({label})")
+
+    # === PHASE 4: Fade to black ===
+    if n_fadeout > 0:
+        last_frame = frames[-1].convert("RGBA")
+        if isinstance(bg_color, str):
+            bg_rgb = tuple(int(bg_color.lstrip("#")[i:i+2], 16) for i in (0, 2, 4))
+        else:
+            bg_rgb = bg_color[:3]
+        black_frame = Image.new("RGBA", last_frame.size, (*bg_rgb, 255))
+        for i in range(n_fadeout):
+            t = i / max(n_fadeout - 1, 1)
+            blended = Image.blend(last_frame, black_frame, t)
+            frames.append(blended.convert("RGB"))
+        print(f"  Fade-out {n_fadeout} frames ({args.fade_out}s)")
 
     # Encode
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
