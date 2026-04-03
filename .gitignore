@@ -34,3 +34,5 @@ htmlcov/
 .coverage
 .pytest_cache/
 data
+posters/*mp4
+posters/*gif
