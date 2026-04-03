@@ -1,0 +1,5 @@
+let's make a 2nd animate script that is just like the 1st one, except that
+it starts zoomed in on the initial cluster of checkins, with the map turned 90 degrees
+and as time progresses and more points are added the map turns and zooms out until it reaches 0 degree turn at the end with a full view of the city,
+then hold that frame for a bit, and then reverse time so the points disappear, but keep the city view at 0 deg and zoomed out.
+ask any clarifying questions.

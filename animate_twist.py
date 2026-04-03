@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""
+Twist animation: zoomed-in + rotated 90° on first cluster, smoothly
+zooming out and untwisting to full city view, then reversing time.
+
+Phases:
+  1. Forward: 90° → 0° rotation, zoomed-in → full view, dots accumulate
+  2. Hold: pause on the full city view
+  3. Reverse: dots disappear newest-first, camera stays at full view
+"""
+
+import argparse
+import csv
+import math
+import os
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from datetime import datetime
+from io import BytesIO
+
+import matplotlib.pyplot as plt
+import numpy as np
+import osmnx as ox
+from matplotlib.font_manager import FontProperties
+from PIL import Image
+from shapely.geometry import Point
+
+import create_map_poster
+from create_map_poster import (
+    FILE_ENCODING,
+    FONTS,
+    create_gradient_fade,
+    fetch_features,
+    fetch_graph,
+    get_crop_limits,
+    get_coordinates,
+    get_edge_colors_by_type,
+    get_edge_widths_by_type,
+    is_latin_script,
+    load_fonts,
+    load_theme,
+)
+
+REEL_WIDTH = 1080
+REEL_HEIGHT = 1920
+
+
+def load_checkin_data(checkins_path, venues_path):
+    venues = {}
+    with open(venues_path, "r", encoding=FILE_ENCODING) as f:
+        for row in csv.DictReader(f):
+            try:
+                vid = row["id"]
+                lat = float(row["latitude"])
+                lon = float(row["longitude"])
+                name = row.get("name", "")
+                venues[vid] = (lat, lon, name)
+            except (ValueError, KeyError):
+                continue
+
+    checkins = []
+    with open(checkins_path, "r", encoding=FILE_ENCODING) as f:
+        for row in csv.DictReader(f):
+            vid = row.get("venue", "")
+            if vid not in venues:
+                continue
+            created = row.get("created", "")
+            if not created:
+                continue
+            try:
+                dt = datetime.fromisoformat(created)
+            except ValueError:
+                continue
+            lat, lon, name = venues[vid]
+            checkins.append((dt, vid, lat, lon, name))
+
+    checkins.sort(key=lambda x: x[0])
+    print(f"✓ Loaded {len(checkins)} checkins matched to {len(venues)} venues")
+    return checkins
+
+
+def build_monthly_cumulative(checkins):
+    monthly = defaultdict(lambda: defaultdict(int))
+    venue_info = {}
+
+    for dt, vid, lat, lon, name in checkins:
+        key = (dt.year, dt.month)
+        monthly[key][vid] += 1
+        venue_info[vid] = (lat, lon, name)
+
+    months = sorted(monthly.keys())
+    cumulative = {}
+    running = defaultdict(int)
+    monthly_totals = {}
+    running_total = 0
+
+    for month in months:
+        for vid, count in monthly[month].items():
+            running[vid] += count
+            running_total += count
+        cumulative[month] = {
+            vid: (cnt, *venue_info[vid]) for vid, cnt in running.items()
+        }
+        monthly_totals[month] = running_total
+
+    return months, cumulative, monthly_totals
+
+
+def find_first_cluster_center(checkins, n=10):
+    """Find the centroid of the first n checkins."""
+    first = checkins[:n]
+    avg_lat = sum(c[2] for c in first) / len(first)
+    avg_lon = sum(c[3] for c in first) / len(first)
+    return avg_lat, avg_lon
+
+
+def render_map_layer(theme, point, dist, width, height):
+    """Render just the map (roads, water, parks) without text. Returns image + metadata."""
+    compensated_dist = dist * (max(height, width) / min(height, width)) / 4
+
+    g = fetch_graph(point, compensated_dist)
+    if g is None:
+        raise RuntimeError("Failed to retrieve street network data.")
+
+    water = fetch_features(point, compensated_dist,
+                           tags={"natural": ["water", "bay", "strait"], "waterway": "riverbank"},
+                           name="water")
+    parks = fetch_features(point, compensated_dist,
+                           tags={"leisure": "park", "landuse": "grass"},
+                           name="parks")
+
+    fig, ax = plt.subplots(figsize=(width, height), facecolor=theme["bg"])
+    ax.set_facecolor(theme["bg"])
+    ax.set_position((0.0, 0.0, 1.0, 1.0))
+
+    g_proj = ox.project_graph(g)
+
+    if water is not None and not water.empty:
+        water_polys = water[water.geometry.type.isin(["Polygon", "MultiPolygon"])]
+        if not water_polys.empty:
+            try:
+                water_polys = ox.projection.project_gdf(water_polys)
+            except Exception:
+                water_polys = water_polys.to_crs(g_proj.graph['crs'])
+            water_polys.plot(ax=ax, facecolor=theme['water'], edgecolor='none', zorder=0.5)
+
+    if parks is not None and not parks.empty:
+        parks_polys = parks[parks.geometry.type.isin(["Polygon", "MultiPolygon"])]
+        if not parks_polys.empty:
+            try:
+                parks_polys = ox.projection.project_gdf(parks_polys)
+            except Exception:
+                parks_polys = parks_polys.to_crs(g_proj.graph['crs'])
+            parks_polys.plot(ax=ax, facecolor=theme['parks'], edgecolor='none', zorder=0.8)
+
+    edge_colors = get_edge_colors_by_type(g_proj)
+    edge_widths = get_edge_widths_by_type(g_proj)
+    crop_xlim, crop_ylim = get_crop_limits(g_proj, point, fig, compensated_dist)
+
+    ox.plot_graph(g_proj, ax=ax, bgcolor=theme['bg'],
+                  node_size=0, edge_color=edge_colors, edge_linewidth=edge_widths,
+                  show=False, close=False)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlim(crop_xlim)
+    ax.set_ylim(crop_ylim)
+
+    crs = g_proj.graph["crs"]
+    xlim = ax.get_xlim()
+    ylim = ax.get_ylim()
+
+    # Render to image
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=200, facecolor=theme["bg"],
+                bbox_inches="tight", pad_inches=0.05)
+    buf.seek(0)
+    map_image = Image.open(buf).convert("RGBA")
+    map_image = map_image.resize((REEL_WIDTH, REEL_HEIGHT), Image.LANCZOS)
+    plt.close(fig)
+
+    return map_image, crop_xlim, crop_ylim, xlim, ylim, crs
+
+
+def render_dots_overlay(month_data, venue_projected, venue_color, min_size, max_size,
+                        max_count, xlim, ylim, width, height):
+    """Render just the venue dots as a transparent overlay."""
+    fig, ax = plt.subplots(figsize=(width, height))
+    ax.set_position((0.0, 0.0, 1.0, 1.0))
+    ax.set_xlim(xlim)
+    ax.set_ylim(ylim)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
+    fig.patch.set_alpha(0)
+    ax.patch.set_alpha(0)
+
+    venues_in_bounds = 0
+    for vid, (count, lat, lon, name) in month_data.items():
+        proj = venue_projected.get(vid)
+        if proj is None or not proj[2]:
+            continue
+        venues_in_bounds += 1
+        px, py = proj[0], proj[1]
+        size = min_size + (max_size - min_size) * (count / max_count)
+        ax.plot(px, py, 'o', color=venue_color, markersize=size, alpha=0.85, zorder=11)
+
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
+                bbox_inches="tight", pad_inches=0.05)
+    buf.seek(0)
+    overlay = Image.open(buf).convert("RGBA")
+    overlay = overlay.resize((REEL_WIDTH, REEL_HEIGHT), Image.LANCZOS)
+    plt.close(fig)
+
+    return overlay, venues_in_bounds
+
+
+def render_text_overlay(theme, display_city, label, stats_text, width, height, fonts):
+    """Render text + gradients as a transparent overlay at target resolution."""
+    fig, ax = plt.subplots(figsize=(width, height))
+    fig.patch.set_alpha(0)
+    ax.set_facecolor("none")
+    ax.set_position((0.0, 0.0, 1.0, 1.0))
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    # Gradients
+    create_gradient_fade(ax, theme['gradient_color'], location='bottom', zorder=10)
+    create_gradient_fade(ax, theme['gradient_color'], location='top', zorder=10)
+
+    scale_factor = min(height, width) / 12.0
+    active_fonts = fonts or FONTS
+
+    if is_latin_script(display_city):
+        spaced_city = "  ".join(list(display_city.upper()))
+    else:
+        spaced_city = display_city
+
+    base_main = 60 * scale_factor
+    city_char_count = len(display_city)
+    if city_char_count > 10:
+        base_main = max(base_main * (10 / city_char_count), 10 * scale_factor)
+
+    if active_fonts:
+        font_main = FontProperties(fname=active_fonts["bold"], size=base_main)
+        font_label = FontProperties(fname=active_fonts["bold"], size=18 * scale_factor)
+        font_stats = FontProperties(fname=active_fonts["regular"], size=14 * scale_factor)
+    else:
+        font_main = FontProperties(family="monospace", weight="bold", size=base_main)
+        font_label = FontProperties(family="monospace", weight="bold", size=18 * scale_factor)
+        font_stats = FontProperties(family="monospace", size=14 * scale_factor)
+
+    ax.text(0.5, 0.14, spaced_city, transform=ax.transAxes,
+            color=theme["text"], ha="center", fontproperties=font_main, zorder=11)
+    ax.plot([0.4, 0.6], [0.125, 0.125], transform=ax.transAxes,
+            color=theme["text"], linewidth=1 * scale_factor, zorder=11)
+    ax.text(0.5, 0.10, label, transform=ax.transAxes,
+            color=theme["text"], ha="center", fontproperties=font_label, zorder=11)
+    ax.text(0.5, 0.07, stats_text, transform=ax.transAxes,
+            color=theme["text"], alpha=0.7, ha="center", fontproperties=font_stats, zorder=11)
+
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
+                bbox_inches="tight", pad_inches=0.05, transparent=True)
+    buf.seek(0)
+    img = Image.open(buf).convert("RGBA")
+    img = img.resize((REEL_WIDTH, REEL_HEIGHT), Image.LANCZOS)
+    plt.close(fig)
+    return img
+
+
+def geo_to_normalized(lat, lon, crop_xlim, crop_ylim, crs):
+    """Convert lat/lon to normalized 0-1 coordinates within the map crop bounds."""
+    proj = ox.projection.project_geometry(
+        Point(lon, lat), crs="EPSG:4326", to_crs=crs
+    )[0]
+    nx = (proj.x - crop_xlim[0]) / (crop_xlim[1] - crop_xlim[0])
+    ny = 1.0 - (proj.y - crop_ylim[0]) / (crop_ylim[1] - crop_ylim[0])  # flip y
+    return nx, ny
+
+
+def apply_zoom_rotate(image, angle_deg, zoom, center_nx, center_ny, bg_color):
+    """
+    Rotate and zoom an image.
+    center_nx, center_ny: normalized 0-1 coordinates of the zoom/rotate center.
+    zoom=1.0 means full view, zoom=3.0 means 3x zoomed in.
+    angle_deg: rotation in degrees.
+    """
+    w, h = image.size
+    cx = center_nx * w
+    cy = center_ny * h
+
+    # Scale up the image by the zoom factor
+    scaled_w = int(w * zoom)
+    scaled_h = int(h * zoom)
+    scaled = image.resize((scaled_w, scaled_h), Image.LANCZOS)
+
+    # The center point in scaled space
+    scaled_cx = cx * zoom
+    scaled_cy = cy * zoom
+
+    # Rotate around the scaled center
+    rotated = scaled.rotate(angle_deg, resample=Image.BICUBIC, expand=True,
+                            center=(scaled_cx, scaled_cy), fillcolor=bg_color)
+
+    # Calculate where our center ended up after rotation with expand
+    rot_w, rot_h = rotated.size
+    dx = (rot_w - scaled_w) / 2
+    dy = (rot_h - scaled_h) / 2
+    final_cx = scaled_cx + dx
+    final_cy = scaled_cy + dy
+
+    # Interpolate crop center: at high zoom, center on cluster; at zoom=1, center on image
+    t = min(1.0, (zoom - 1.0) / 2.0)
+    img_cx = rot_w / 2
+    img_cy = rot_h / 2
+    crop_cx = img_cx * (1 - t) + final_cx * t
+    crop_cy = img_cy * (1 - t) + final_cy * t
+
+    # Crop the target-sized region
+    left = crop_cx - w / 2
+    top = crop_cy - h / 2
+    right = left + w
+    bottom = top + h
+
+    # Pad if needed (when crop extends beyond rotated image)
+    pad_left = max(0, -left)
+    pad_top = max(0, -top)
+    left = max(0, left)
+    top = max(0, top)
+    right = min(rot_w, right)
+    bottom = min(rot_h, bottom)
+
+    cropped = rotated.crop((int(left), int(top), int(right), int(bottom)))
+
+    # Create output with background color and paste cropped region
+    result = Image.new("RGBA", (w, h), bg_color)
+    result.paste(cropped, (int(pad_left), int(pad_top)))
+
+    return result
+
+
+def ease_in_out(t):
+    """Smooth easing function."""
+    return t * t * (3 - 2 * t)
+
+
+def frames_to_mp4(frames, output_path, fps=10):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        print(f"Writing {len(frames)} frames to temp directory...")
+        for i, frame in enumerate(frames):
+            frame.save(os.path.join(tmpdir, f"frame_{i:05d}.png"))
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-framerate", str(fps),
+            "-i", os.path.join(tmpdir, "frame_%05d.png"),
+            "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            output_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"ffmpeg error: {result.stderr}")
+            return False
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Twist animation: zoom+rotate checkins over time")
+    parser.add_argument("--city", "-c", required=True, help="City name")
+    parser.add_argument("--country", "-C", required=True, help="Country name")
+    parser.add_argument("--checkins", required=True, help="Path to checkins CSV")
+    parser.add_argument("--venues", required=True, help="Path to venues CSV")
+    parser.add_argument("--theme", "-t", default="noir", help="Theme name")
+    parser.add_argument("--distance", "-d", type=int, default=12000, help="Map radius in meters")
+    parser.add_argument("--latitude", "-lat", type=float, help="Override latitude")
+    parser.add_argument("--longitude", "-long", type=float, help="Override longitude")
+    parser.add_argument("--output", "-o", default="posters/checkins_twist.mp4", help="Output MP4 path")
+    parser.add_argument("--fps", type=int, default=30, help="Frames per second (default: 30)")
+    parser.add_argument("--hold", type=int, default=2, help="Seconds to hold full view (default: 2)")
+    parser.add_argument("--start-zoom", type=float, default=3.0, help="Initial zoom factor (default: 3.0)")
+    parser.add_argument("--forward-duration", type=float, default=15.0, help="Forward phase duration in seconds (default: 15)")
+    parser.add_argument("--reverse-duration", type=float, default=10.0, help="Reverse phase duration in seconds (default: 10)")
+    parser.add_argument("--font-family", type=str, help="Google Fonts family name")
+    args = parser.parse_args()
+
+    width = 9.0
+    height = 16.0
+
+    theme = load_theme(args.theme)
+    create_map_poster.THEME = theme
+    bg_color = tuple(int(theme["bg"].lstrip("#")[i:i+2], 16) for i in (0, 2, 4)) + (255,)
+
+    custom_fonts = None
+    if args.font_family:
+        custom_fonts = load_fonts(args.font_family)
+
+    if args.latitude and args.longitude:
+        point = (args.latitude, args.longitude)
+    else:
+        point = get_coordinates(args.city, args.country)
+
+    # Load checkin data
+    checkins = load_checkin_data(args.checkins, args.venues)
+    if not checkins:
+        print("No checkins matched to venues.")
+        sys.exit(1)
+
+    months, cumulative, monthly_totals = build_monthly_cumulative(checkins)
+    print(f"✓ {len(months)} months of data: {months[0][0]}/{months[0][1]:02d} - {months[-1][0]}/{months[-1][1]:02d}")
+
+    # Render base map first so we can filter checkins to in-bounds venues
+    print("Rendering base map at high resolution...")
+    map_image, crop_xlim, crop_ylim, xlim, ylim, crs = render_map_layer(
+        theme, point, args.distance, width, height
+    )
+
+    # Pre-project venues
+    venue_projected = {}
+    for month_data in cumulative.values():
+        for vid, (count, lat, lon, name) in month_data.items():
+            if vid not in venue_projected:
+                proj = ox.projection.project_geometry(
+                    Point(lon, lat), crs="EPSG:4326", to_crs=crs
+                )[0]
+                px, py = proj.x, proj.y
+                in_bounds = (crop_xlim[0] <= px <= crop_xlim[1] and
+                             crop_ylim[0] <= py <= crop_ylim[1])
+                venue_projected[vid] = (px, py, in_bounds)
+
+    # Find first cluster center using only in-bounds checkins
+    in_bounds_vids = {vid for vid, (_, _, ib) in venue_projected.items() if ib}
+    in_bounds_checkins = [(dt, vid, lat, lon, name) for dt, vid, lat, lon, name in checkins
+                          if vid in in_bounds_vids]
+    cluster_lat, cluster_lon = find_first_cluster_center(in_bounds_checkins)
+    cluster_nx, cluster_ny = geo_to_normalized(cluster_lat, cluster_lon, crop_xlim, crop_ylim, crs)
+    print(f"✓ First cluster center: {cluster_lat:.4f}, {cluster_lon:.4f}")
+    print(f"✓ Cluster normalized: ({cluster_nx:.3f}, {cluster_ny:.3f})")
+
+    max_count = max(
+        count for month_data in cumulative.values()
+        for vid, (count, *_) in month_data.items()
+        if venue_projected.get(vid, (0, 0, False))[2]
+    )
+
+    venue_color = theme.get("venue", theme["text"])
+    min_size = 2
+    max_size = 14
+
+    n_forward = int(args.fps * args.forward_duration)
+    n_hold = int(args.fps * args.hold)
+    n_reverse = int(args.fps * args.reverse_duration)
+    total_frames = n_forward + n_hold + n_reverse
+    n_months = len(months)
+    print(f"Generating {total_frames} frames ({n_forward} forward + {n_hold} hold + {n_reverse} reverse)...")
+
+    # Pre-render dot overlays for each month (reused across interpolated frames)
+    print("  Pre-rendering dot overlays...")
+    dot_overlays = []
+    dot_meta = []
+    for month in months:
+        dots_overlay, venues_in_bounds = render_dots_overlay(
+            cumulative[month], venue_projected, venue_color,
+            min_size, max_size, max_count, xlim, ylim, width, height
+        )
+        dot_overlays.append(dots_overlay)
+        year, mo = month
+        dot_meta.append((f"{year}-{mo:02d}", monthly_totals[month], venues_in_bounds))
+
+    frames = []
+
+    # === PHASE 1: Forward (zoom out + untwist + accumulate dots) ===
+    prev_month_idx = -1
+    combined = None
+    for i in range(n_forward):
+        # Camera: smooth interpolation over all forward frames
+        t = ease_in_out(i / max(n_forward - 1, 1))
+        angle = 90.0 * (1.0 - t)  # 90° → 0°
+        zoom = args.start_zoom + (1.0 - args.start_zoom) * t  # 3x → 1x
+
+        # Data: map frame index to month index
+        month_idx = min(int(t * n_months), n_months - 1)
+
+        # Only re-composite when the month changes
+        if month_idx != prev_month_idx:
+            combined = Image.alpha_composite(map_image.copy(), dot_overlays[month_idx])
+            prev_month_idx = month_idx
+
+        # Apply rotation + zoom
+        map_frame = apply_zoom_rotate(combined, angle, zoom, cluster_nx, cluster_ny, bg_color)
+
+        # Text overlay
+        label, total, venues_in_bounds = dot_meta[month_idx]
+        stats_text = f"{total:,} checkins  ·  {venues_in_bounds:,} places"
+        text_overlay = render_text_overlay(theme, args.city, label, stats_text,
+                                           width, height, custom_fonts)
+
+        map_frame = map_frame.convert("RGBA")
+        final = Image.alpha_composite(map_frame, text_overlay)
+        frames.append(final.convert("RGB"))
+
+        if (i + 1) % 30 == 0 or i == n_forward - 1:
+            print(f"  Forward {i+1}/{n_forward} ({label}, {angle:.1f}°, {zoom:.1f}x)")
+
+    # === PHASE 2: Hold ===
+    hold_frame = frames[-1]
+    for _ in range(n_hold):
+        frames.append(hold_frame)
+    print(f"  Hold {n_hold} frames ({args.hold}s)")
+
+    # === PHASE 3: Reverse (newest dots disappear first, camera stays at 0°/1x) ===
+    # Pre-composite the no-rotation version of the map for the reverse phase
+    prev_month_idx = -1
+    map_frame_static = None
+    for i in range(n_reverse):
+        t = ease_in_out(i / max(n_reverse - 1, 1))
+        # Map t to months in reverse: start from last month, end at first
+        month_idx = max(0, n_months - 1 - int(t * n_months))
+
+        if month_idx != prev_month_idx:
+            combined = Image.alpha_composite(map_image.copy(), dot_overlays[month_idx])
+            map_frame_static = apply_zoom_rotate(combined, 0, 1.0, cluster_nx, cluster_ny, bg_color)
+            prev_month_idx = month_idx
+
+        label, total, venues_in_bounds = dot_meta[month_idx]
+        stats_text = f"{total:,} checkins  ·  {venues_in_bounds:,} places"
+        text_overlay = render_text_overlay(theme, args.city, label, stats_text,
+                                           width, height, custom_fonts)
+
+        mf = map_frame_static.convert("RGBA")
+        final = Image.alpha_composite(mf, text_overlay)
+        frames.append(final.convert("RGB"))
+
+        if (i + 1) % 30 == 0 or i == n_reverse - 1:
+            print(f"  Reverse {i+1}/{n_reverse} ({label})")
+
+    # Encode
+    os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+    print(f"Encoding MP4 at {args.fps}fps...")
+    if frames_to_mp4(frames, args.output, fps=args.fps):
+        duration = len(frames) / args.fps
+        print(f"✓ Saved to {args.output} ({len(frames)} frames, {duration:.1f}s)")
+    else:
+        print("✗ MP4 encoding failed.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
