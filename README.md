@@ -277,11 +277,22 @@ uv run ./animate_checkins.py -c "Philadelphia" -C "USA" -t midnight_blue \
 
 ### Twist Animation
 
-A cinematic variant: starts zoomed in and rotated 90° on your first cluster of checkins, then smoothly untwists and zooms out to the full city view as dots accumulate. After a hold, the dots disappear in reverse chronological order, ending with a fade to the background color.
+A cinematic variant: starts zoomed in and rotated 90° on your first cluster of checkins, then smoothly untwists and zooms out to the full city view as dots accumulate. The zoom lands with a satisfying bounce overshoot. After a hold, the dots disappear in reverse chronological order, ending with a fade to the background color.
+
+Visual effects:
+- **Frontier tint**: New venues glow warm; older venues cool down unless frequently revisited
+- **New-venue pulse**: A glow ring highlights venues the first month they appear
+- **Cluster burst**: Radial glow when 3+ new venues appear near each other in the same month
+- **Smooth tweening**: Dot sizes interpolate between months instead of snapping
 
 ```bash
-uv run ./animate_twist.py -c "New York" -C "USA" -t noir \
+uv run ./animate_twist.py -c "Philadelphia" -C "USA" -t neon_cyberpunk \
   --checkins data/checkins.csv --venues data/venues.csv
+
+# With trails, season tints, and audio
+uv run ./animate_twist.py -c "Philadelphia" -C "USA" -t neon_cyberpunk \
+  --checkins data/checkins.csv --venues data/venues.csv \
+  --trails --seasons --audio music/track.mp3
 
 # Customize timing and zoom
 uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
@@ -307,6 +318,9 @@ uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
 | `--reverse-duration` | | Reverse phase duration (seconds) | 3 |
 | `--fade-out` | | Fade to background duration (seconds) | 1 |
 | `--font-family` | | Google Fonts family name | |
+| `--audio` | | Path to audio file to mux into output | |
+| `--trails` | | Draw lines connecting venues in visit order | |
+| `--seasons` | | Tint map by season (warm summers, cool winters) | |
 
 ### CSV Format
 
@@ -316,9 +330,10 @@ uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
 
 ### Adding Audio
 
-Use `add_audio.sh` to add a music track to any generated video. The audio is trimmed to the video length with a 2-second fade-out at the end.
+Use `add_audio.sh` to add a music track to any generated video, or use the `--audio` flag on `animate_twist.py` to mux audio automatically. The audio is trimmed to the video length with a 2-second fade-out at the end.
 
 ```bash
+# Standalone script (works with any video)
 ./add_audio.sh posters/checkins_twist.mp4 music/track.mp3
 
 # Custom output path
@@ -366,6 +381,8 @@ map_poster/
 ├── animate_checkins.py     # Checkin animation (dots accumulate over time)
 ├── animate_twist.py        # Twist animation (zoom + rotate cinematic effect)
 ├── add_audio.sh            # Add music track to generated videos
+├── generate_maps.sh        # Example: generate static posters
+├── generate_twist.sh       # Example: generate twist animation
 ├── font_management.py      # Font loading and Google Fonts integration
 ├── themes/                 # Theme JSON files
 ├── fonts/                  # Font files
