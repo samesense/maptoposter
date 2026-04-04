@@ -18,9 +18,12 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime
 from io import BytesIO
 
+import matplotlib
+matplotlib.use("agg")
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
@@ -241,6 +244,38 @@ def render_dots_overlay(month_data, venue_projected, venue_color, cool_color, mi
             ax.plot(px, py, 'o', color=dot_color, markersize=size,
                     alpha=dot_alpha, zorder=11)
 
+    # Cluster burst: radial glow when 3+ new venues appear near each other
+    new_positions = []
+    for vid, (count, lat, lon, name) in month_data.items():
+        proj = venue_projected.get(vid)
+        if proj is None or not proj[2]:
+            continue
+        if first_seen is not None and first_seen.get(vid) == current_month_idx:
+            new_positions.append((proj[0], proj[1]))
+
+    if len(new_positions) >= 3:
+        map_width = xlim[1] - xlim[0]
+        cluster_thresh = map_width * 0.05
+        # Simple clustering: group new venues within threshold distance
+        used = set()
+        for i_pos, (x1, y1) in enumerate(new_positions):
+            if i_pos in used:
+                continue
+            cluster = [(x1, y1)]
+            used.add(i_pos)
+            for j_pos, (x2, y2) in enumerate(new_positions):
+                if j_pos in used:
+                    continue
+                if math.sqrt((x2 - x1)**2 + (y2 - y1)**2) < cluster_thresh:
+                    cluster.append((x2, y2))
+                    used.add(j_pos)
+            if len(cluster) >= 3:
+                cx = sum(p[0] for p in cluster) / len(cluster)
+                cy = sum(p[1] for p in cluster) / len(cluster)
+                for burst_size, burst_alpha in [(70, 0.04), (50, 0.08), (30, 0.15)]:
+                    ax.plot(cx, cy, 'o', color=venue_color, markersize=burst_size,
+                            alpha=burst_alpha, zorder=10)
+
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
                 bbox_inches="tight", pad_inches=0, transparent=True)
@@ -250,6 +285,44 @@ def render_dots_overlay(month_data, venue_projected, venue_color, cool_color, mi
     plt.close(fig)
 
     return overlay, venues_in_bounds
+
+
+def render_trails_overlay(checkins_up_to, venue_projected, venue_color, xlim, ylim, width, height):
+    """Render lines connecting venues in chronological visit order."""
+    fig, ax = plt.subplots(figsize=(width, height))
+    ax.set_position((0.0, 0.0, 1.0, 1.0))
+    ax.set_xlim(xlim)
+    ax.set_ylim(ylim)
+    ax.set_aspect("equal", adjustable="box")
+    ax.axis("off")
+    fig.patch.set_alpha(0)
+    ax.patch.set_alpha(0)
+
+    # Build ordered list of unique venue positions (first visit order)
+    seen = set()
+    trail_points = []
+    for _, vid, _, _, _ in checkins_up_to:
+        if vid in seen:
+            continue
+        seen.add(vid)
+        proj = venue_projected.get(vid)
+        if proj is None or not proj[2]:
+            continue
+        trail_points.append((proj[0], proj[1]))
+
+    if len(trail_points) >= 2:
+        xs = [p[0] for p in trail_points]
+        ys = [p[1] for p in trail_points]
+        ax.plot(xs, ys, '-', color=venue_color, linewidth=0.5, alpha=0.15, zorder=5)
+
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
+                bbox_inches="tight", pad_inches=0, transparent=True)
+    buf.seek(0)
+    overlay = Image.open(buf).convert("RGBA")
+    overlay = overlay.resize((REEL_WIDTH, REEL_HEIGHT), Image.LANCZOS)
+    plt.close(fig)
+    return overlay
 
 
 def render_text_overlay(theme, display_city, label, stats_text, width, height, fonts,
@@ -377,12 +450,10 @@ def apply_zoom_rotate(image, angle_deg, zoom, center_nx, center_ny, bg_color):
     final_cx = scaled_cx + dx
     final_cy = scaled_cy + dy
 
-    # Interpolate crop center: at high zoom, center on cluster; at zoom=1, center on image
-    t = min(1.0, (zoom - 1.0) / 2.0)
-    img_cx = rot_w / 2
-    img_cy = rot_h / 2
-    crop_cx = img_cx * (1 - t) + final_cx * t
-    crop_cy = img_cy * (1 - t) + final_cy * t
+    # Always center on the target point — the enlarged map (coverage factor)
+    # ensures there's enough content around it at any zoom level
+    crop_cx = final_cx
+    crop_cy = final_cy
 
     # Crop the target-sized region — bleed guarantees we never hit the edge
     left = int(crop_cx - w / 2)
@@ -394,6 +465,16 @@ def apply_zoom_rotate(image, angle_deg, zoom, center_nx, center_ny, bg_color):
     result = cropped.convert("RGBA")
 
     return result
+
+
+def _render_dots_worker(args):
+    """Top-level worker for ProcessPoolExecutor (must be picklable)."""
+    return render_dots_overlay(*args)
+
+
+def _render_trails_worker(args):
+    """Top-level worker for ProcessPoolExecutor (must be picklable)."""
+    return render_trails_overlay(*args)
 
 
 def ease_in_out(t):
@@ -447,6 +528,8 @@ def main():
     parser.add_argument("--fade-out", type=float, default=1.0, help="Fade to black at end in seconds (default: 1)")
     parser.add_argument("--font-family", type=str, help="Google Fonts family name")
     parser.add_argument("--audio", type=str, help="Path to audio file (mp3/wav) to mux into output")
+    parser.add_argument("--trails", action="store_true", help="Draw lines connecting venues in visit order")
+    parser.add_argument("--seasons", action="store_true", help="Tint map by season (warm summers, cool winters)")
     args = parser.parse_args()
 
     width = 9.0
@@ -535,46 +618,87 @@ def main():
     n_months = len(months)
     print(f"Generating {total_frames} frames ({n_forward} forward + {n_hold} hold + {n_reverse} reverse + {n_fadeout} fade-out)...")
 
-    # Pre-render dot overlays for each month (reused across interpolated frames)
-    print("  Pre-rendering dot overlays...")
-    dot_overlays = []
+    # Pre-render dot overlays in parallel (matplotlib needs separate processes)
+    n_workers = min(os.cpu_count() or 4, len(months))
+    print(f"  Pre-rendering dot overlays ({n_workers} workers)...")
+    dot_args = [
+        (cumulative[month], venue_projected, venue_color, cool_color,
+         min_size, max_size, max_count, xlim, ylim, width, height,
+         first_seen, month_idx)
+        for month_idx, month in enumerate(months)
+    ]
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        dot_results = list(pool.map(_render_dots_worker, dot_args))
+    dot_overlays = [r[0] for r in dot_results]
     dot_meta = []
     for month_idx, month in enumerate(months):
-        dots_overlay, venues_in_bounds = render_dots_overlay(
-            cumulative[month], venue_projected, venue_color, cool_color,
-            min_size, max_size, max_count, xlim, ylim, width, height,
-            first_seen=first_seen, current_month_idx=month_idx,
-        )
-        dot_overlays.append(dots_overlay)
         year, mo = month
+        venues_in_bounds = dot_results[month_idx][1]
         dot_meta.append((f"{year}-{mo:02d}", monthly_totals[month], venues_in_bounds))
+
+    # Pre-render trail overlays in parallel if --trails enabled
+    trail_overlays = None
+    if args.trails:
+        print(f"  Pre-rendering trail overlays ({n_workers} workers)...")
+        trail_args = []
+        for month_idx, month in enumerate(months):
+            checkins_up_to = [c for c in in_bounds_checkins
+                              if (c[0].year, c[0].month) <= month]
+            trail_args.append((checkins_up_to, venue_projected, venue_color,
+                               xlim, ylim, width, height))
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            trail_overlays = list(pool.map(_render_trails_worker, trail_args))
+
+    # Pre-compute season tints if --seasons enabled
+    SEASON_COLORS = {
+        12: (0.4, 0.5, 0.8), 1: (0.4, 0.5, 0.8), 2: (0.4, 0.5, 0.8),   # winter
+        3: (0.5, 0.8, 0.5), 4: (0.5, 0.8, 0.5), 5: (0.5, 0.8, 0.5),     # spring
+        6: (0.9, 0.7, 0.3), 7: (0.9, 0.7, 0.3), 8: (0.9, 0.7, 0.3),     # summer
+        9: (0.8, 0.5, 0.3), 10: (0.8, 0.5, 0.3), 11: (0.8, 0.5, 0.3),   # autumn
+    }
+    season_tints = None
+    if args.seasons:
+        season_tints = []
+        for year, mo in months:
+            r, g, b = SEASON_COLORS[mo]
+            tint = Image.new("RGBA", (REEL_WIDTH, REEL_HEIGHT),
+                             (int(r * 255), int(g * 255), int(b * 255), 18))
+            season_tints.append(tint)
 
     frames = []
 
     # === PHASE 1: Forward (zoom out + untwist + accumulate dots) ===
-    prev_month_idx = -1
-    combined = None
-    for i in range(n_forward):
+    def render_forward_frame(i):
         raw_t = i / max(n_forward - 1, 1)
         t = ease_in_out(raw_t)
         t_zoom = ease_out_back(raw_t)
-        angle = 90.0 * (1.0 - t)  # 90° → 0°
+        angle = 90.0 * (1.0 - t)
         zoom = effective_start_zoom + (end_zoom - effective_start_zoom) * t_zoom
-
         city_alpha = t
 
-        # Data: map frame index to month index
-        month_idx = min(int(t * n_months), n_months - 1)
+        month_t = t * n_months
+        month_idx = min(int(month_t), n_months - 1)
+        month_idx_next = min(month_idx + 1, n_months - 1)
+        frac = month_t - month_idx if month_idx < n_months - 1 else 0.0
 
-        # Only re-composite when the month changes
-        if month_idx != prev_month_idx:
-            combined = Image.alpha_composite(map_image.copy(), dot_overlays[month_idx])
-            prev_month_idx = month_idx
+        if frac > 0.001 and month_idx != month_idx_next:
+            blended_dots = Image.blend(dot_overlays[month_idx], dot_overlays[month_idx_next], frac)
+        else:
+            blended_dots = dot_overlays[month_idx]
 
-        # Apply rotation + zoom
+        base = map_image.copy()
+        if season_tints is not None:
+            base = Image.alpha_composite(base, season_tints[month_idx])
+        if trail_overlays is not None:
+            if frac > 0.001 and month_idx != month_idx_next:
+                blended_trails = Image.blend(trail_overlays[month_idx], trail_overlays[month_idx_next], frac)
+            else:
+                blended_trails = trail_overlays[month_idx]
+            base = Image.alpha_composite(base, blended_trails)
+        combined = Image.alpha_composite(base, blended_dots)
+
         map_frame = apply_zoom_rotate(combined, angle, zoom, cluster_nx, cluster_ny, bg_color)
 
-        # Text overlay
         label, total, venues_in_bounds = dot_meta[month_idx]
         stats_text = f"{total:,} checkins  ·  {venues_in_bounds:,} places"
         text_overlay = render_text_overlay(theme, args.city, label, stats_text,
@@ -583,8 +707,14 @@ def main():
 
         map_frame = map_frame.convert("RGBA")
         final = Image.alpha_composite(map_frame, text_overlay)
-        frames.append(final.convert("RGB"))
+        return final.convert("RGB"), i, label, angle, zoom, city_alpha
 
+    print("  Rendering forward frames...")
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+        forward_results = list(pool.map(render_forward_frame, range(n_forward)))
+    for result in forward_results:
+        frame, i, label, angle, zoom, city_alpha = result
+        frames.append(frame)
         if (i + 1) % 30 == 0 or i == n_forward - 1:
             print(f"  Forward {i+1}/{n_forward} ({label}, {angle:.1f}°, {zoom:.1f}x, city:{city_alpha:.2f})")
 
@@ -595,18 +725,29 @@ def main():
     print(f"  Hold {n_hold} frames ({args.hold}s)")
 
     # === PHASE 3: Reverse (newest dots disappear first, camera stays at 0°/1x) ===
-    # Pre-composite the no-rotation version of the map for the reverse phase
-    prev_month_idx = -1
-    map_frame_static = None
-    for i in range(n_reverse):
+    def render_reverse_frame(i):
         t = ease_in_out(i / max(n_reverse - 1, 1))
-        # Map t to months in reverse: start from last month, end at first
-        month_idx = max(0, n_months - 1 - int(t * n_months))
+        rev_t = t * n_months
+        month_idx = max(0, n_months - 1 - int(rev_t))
+        month_idx_prev = max(0, month_idx - 1)
+        frac = rev_t - int(rev_t) if month_idx > 0 else 0.0
 
-        if month_idx != prev_month_idx:
-            combined = Image.alpha_composite(map_image.copy(), dot_overlays[month_idx])
-            map_frame_static = apply_zoom_rotate(combined, 0, end_zoom, cluster_nx, cluster_ny, bg_color)
-            prev_month_idx = month_idx
+        if frac > 0.001 and month_idx != month_idx_prev:
+            blended_dots = Image.blend(dot_overlays[month_idx], dot_overlays[month_idx_prev], frac)
+        else:
+            blended_dots = dot_overlays[month_idx]
+
+        base = map_image.copy()
+        if season_tints is not None:
+            base = Image.alpha_composite(base, season_tints[month_idx])
+        if trail_overlays is not None:
+            if frac > 0.001 and month_idx != month_idx_prev:
+                blended_trails = Image.blend(trail_overlays[month_idx], trail_overlays[month_idx_prev], frac)
+            else:
+                blended_trails = trail_overlays[month_idx]
+            base = Image.alpha_composite(base, blended_trails)
+        combined = Image.alpha_composite(base, blended_dots)
+        map_frame_static = apply_zoom_rotate(combined, 0, end_zoom, cluster_nx, cluster_ny, bg_color)
 
         label, total, venues_in_bounds = dot_meta[month_idx]
         stats_text = f"{total:,} checkins  ·  {venues_in_bounds:,} places"
@@ -615,8 +756,14 @@ def main():
 
         mf = map_frame_static.convert("RGBA")
         final = Image.alpha_composite(mf, text_overlay)
-        frames.append(final.convert("RGB"))
+        return final.convert("RGB"), i, label
 
+    print("  Rendering reverse frames...")
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+        reverse_results = list(pool.map(render_reverse_frame, range(n_reverse)))
+    for result in reverse_results:
+        frame, i, label = result
+        frames.append(frame)
         if (i + 1) % 30 == 0 or i == n_reverse - 1:
             print(f"  Reverse {i+1}/{n_reverse} ({label})")
 
@@ -652,7 +799,7 @@ def main():
         vdur = float(probe.stdout.strip())
         fade_start = max(0, vdur - 2)
 
-        tmp_output = args.output + ".tmp.mp4"
+        tmp_output = args.output + f".tmp{os.getpid()}.mp4"
         mux_cmd = [
             "ffmpeg", "-y", "-i", args.output, "-i", args.audio,
             "-filter_complex", f"[1:a]afade=t=out:st={fade_start}:d=2[a]",

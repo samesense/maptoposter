@@ -10,5 +10,5 @@ uv run python animate_twist.py \
   -c "Philadelphia" -C "USA" \
   -t "$THEME" -d 12000 \
   --checkins "$CHECKINS" --venues "$VENUES" \
-  -o "vids/phl_twist_${THEME}.mp4" \
-  --fps 30 --audio THX.mp3
+  -o "vids/phl_twist_trails_${THEME}.mp4" \
+  --fps 30 --audio THX.mp3 --trails
