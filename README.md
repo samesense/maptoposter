@@ -240,6 +240,93 @@ python create_map_poster.py -c "Tokyo" -C "Japan" --all-themes
 | `copper_patina` | Oxidized copper aesthetic |
 | `monochrome_blue` | Single blue color family |
 
+## Animation
+
+Two animation scripts turn your checkin history into videos. Both require checkin and venue CSV files, and output 9:16 (Reels/Shorts) MP4 video via ffmpeg.
+
+### Checkin Animation
+
+Renders a static base map, then overlays venue dots that grow as checkin counts accumulate month by month. A HUD shows the current date, total checkins, and number of places.
+
+```bash
+uv run ./animate_checkins.py -c "New York" -C "USA" -t noir \
+  --checkins data/checkins.csv --venues data/venues.csv
+
+# With custom center, distance, and output path
+uv run ./animate_checkins.py -c "Philadelphia" -C "USA" -t midnight_blue \
+  -lat 39.95 -long -75.16 -d 8000 \
+  --checkins data/checkins.csv --venues data/venues.csv \
+  -o posters/philly_checkins.mp4
+```
+
+| Option | Short | Description | Default |
+|--------|-------|-------------|---------|
+| `--city` | `-c` | City name (required) | |
+| `--country` | `-C` | Country name (required) | |
+| `--checkins` | | Path to checkins CSV (required) | |
+| `--venues` | | Path to venues CSV (required) | |
+| `--theme` | `-t` | Theme name | noir |
+| `--distance` | `-d` | Map radius in meters | 12000 |
+| `--latitude` | `-lat` | Override latitude | |
+| `--longitude` | `-long` | Override longitude | |
+| `--output` | `-o` | Output file path (.mp4 or .gif) | posters/checkins_animation.mp4 |
+| `--fps` | | Frames per second | 10 |
+| `--hold-last` | | Seconds to hold final frame | 3 |
+| `--frame-duration` | | Duration per frame in ms (GIF only) | 100 |
+| `--font-family` | | Google Fonts family name | |
+
+### Twist Animation
+
+A cinematic variant: starts zoomed in and rotated 90° on your first cluster of checkins, then smoothly untwists and zooms out to the full city view as dots accumulate. After a hold, the dots disappear in reverse chronological order, ending with a fade to the background color.
+
+```bash
+uv run ./animate_twist.py -c "New York" -C "USA" -t noir \
+  --checkins data/checkins.csv --venues data/venues.csv
+
+# Customize timing and zoom
+uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
+  --checkins data/checkins.csv --venues data/venues.csv \
+  --start-zoom 4.0 --forward-duration 10 --reverse-duration 4
+```
+
+| Option | Short | Description | Default |
+|--------|-------|-------------|---------|
+| `--city` | `-c` | City name (required) | |
+| `--country` | `-C` | Country name (required) | |
+| `--checkins` | | Path to checkins CSV (required) | |
+| `--venues` | | Path to venues CSV (required) | |
+| `--theme` | `-t` | Theme name | noir |
+| `--distance` | `-d` | Map radius in meters | 12000 |
+| `--latitude` | `-lat` | Override latitude | |
+| `--longitude` | `-long` | Override longitude | |
+| `--output` | `-o` | Output MP4 path | posters/checkins_twist.mp4 |
+| `--fps` | | Frames per second | 30 |
+| `--hold` | | Seconds to hold full view | 2 |
+| `--start-zoom` | | Initial zoom factor | 3.0 |
+| `--forward-duration` | | Forward phase duration (seconds) | 8 |
+| `--reverse-duration` | | Reverse phase duration (seconds) | 3 |
+| `--fade-out` | | Fade to background duration (seconds) | 1 |
+| `--font-family` | | Google Fonts family name | |
+
+### CSV Format
+
+**checkins.csv** must have columns: `venue` (venue ID), `created` (ISO 8601 datetime).
+
+**venues.csv** must have columns: `id`, `latitude`, `longitude`. An optional `name` column is supported.
+
+### Adding Audio
+
+Use `add_audio.sh` to add a music track to any generated video. The audio is trimmed to the video length with a 2-second fade-out at the end.
+
+```bash
+./add_audio.sh posters/checkins_twist.mp4 music/track.mp3
+
+# Custom output path
+./add_audio.sh posters/checkins_twist.mp4 music/track.mp3 posters/final_with_audio.mp4
+```
+
+Requires ffmpeg.
+
 ## Output
 
 Posters are saved to `posters/` directory with format:
@@ -275,13 +362,16 @@ Create a JSON file in `themes/` directory:
 
 ```text
 map_poster/
-├── create_map_poster.py    # Main script
+├── create_map_poster.py    # Main poster script
+├── animate_checkins.py     # Checkin animation (dots accumulate over time)
+├── animate_twist.py        # Twist animation (zoom + rotate cinematic effect)
+├── add_audio.sh            # Add music track to generated videos
 ├── font_management.py      # Font loading and Google Fonts integration
 ├── themes/                 # Theme JSON files
 ├── fonts/                  # Font files
 │   ├── Roboto-*.ttf        # Default Roboto fonts
 │   └── cache/              # Downloaded Google Fonts (auto-generated)
-├── posters/                # Generated posters
+├── posters/                # Generated posters and videos
 └── README.md
 ```
 
