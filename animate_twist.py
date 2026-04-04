@@ -10,6 +10,7 @@ Phases:
 """
 
 import argparse
+import colorsys
 import csv
 import math
 import os
@@ -20,6 +21,7 @@ from collections import defaultdict
 from datetime import datetime
 from io import BytesIO
 
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 import osmnx as ox
@@ -105,7 +107,13 @@ def build_monthly_cumulative(checkins):
         }
         monthly_totals[month] = running_total
 
-    return months, cumulative, monthly_totals
+    first_seen = {}
+    for month_idx, month in enumerate(months):
+        for vid in monthly[month]:
+            if vid not in first_seen:
+                first_seen[vid] = month_idx
+
+    return months, cumulative, monthly_totals, first_seen
 
 
 def find_first_cluster_center(checkins, n=10):
@@ -184,9 +192,10 @@ def render_map_layer(theme, point, dist, width, height):
     return map_image, crop_xlim, crop_ylim, xlim, ylim, crs
 
 
-def render_dots_overlay(month_data, venue_projected, venue_color, min_size, max_size,
-                        max_count, xlim, ylim, width, height):
-    """Render just the venue dots as a transparent overlay."""
+def render_dots_overlay(month_data, venue_projected, venue_color, cool_color, min_size, max_size,
+                        max_count, xlim, ylim, width, height,
+                        first_seen=None, current_month_idx=0):
+    """Render venue dots with frontier tint and new-venue pulse."""
     fig, ax = plt.subplots(figsize=(width, height))
     ax.set_position((0.0, 0.0, 1.0, 1.0))
     ax.set_xlim(xlim)
@@ -196,6 +205,9 @@ def render_dots_overlay(month_data, venue_projected, venue_color, min_size, max_
     fig.patch.set_alpha(0)
     ax.patch.set_alpha(0)
 
+    vc_rgb = np.array(mcolors.to_rgb(venue_color))
+    cc_rgb = np.array(mcolors.to_rgb(cool_color))
+
     venues_in_bounds = 0
     for vid, (count, lat, lon, name) in month_data.items():
         proj = venue_projected.get(vid)
@@ -204,7 +216,30 @@ def render_dots_overlay(month_data, venue_projected, venue_color, min_size, max_
         venues_in_bounds += 1
         px, py = proj[0], proj[1]
         size = min_size + (max_size - min_size) * (count / max_count)
-        ax.plot(px, py, 'o', color=venue_color, markersize=size, alpha=0.85, zorder=11)
+
+        # Frontier tint: blend recency (when first seen) with frequency (visit count)
+        # so frequently revisited old spots stay warm, not dim
+        if first_seen is not None and current_month_idx > 0:
+            age = (current_month_idx - first_seen.get(vid, 0)) / current_month_idx
+            recency = 1.0 - age
+            frequency = count / max_count
+            warmth = max(recency, frequency)
+            dot_color = tuple(cc_rgb + (vc_rgb - cc_rgb) * warmth)
+            dot_alpha = 0.5 + 0.45 * warmth
+        else:
+            dot_color = venue_color
+            dot_alpha = 0.85
+
+        # New-venue pulse: glow ring for venues first seen this month
+        is_new = first_seen is not None and first_seen.get(vid) == current_month_idx
+        if is_new:
+            ax.plot(px, py, 'o', color=venue_color, markersize=size * 2.5,
+                    alpha=0.25, zorder=10.5)
+            ax.plot(px, py, 'o', color=venue_color, markersize=size * 1.5,
+                    alpha=dot_alpha, zorder=11)
+        else:
+            ax.plot(px, py, 'o', color=dot_color, markersize=size,
+                    alpha=dot_alpha, zorder=11)
 
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=200, facecolor=(0, 0, 0, 0),
@@ -366,6 +401,12 @@ def ease_in_out(t):
     return t * t * (3 - 2 * t)
 
 
+def ease_out_back(t, overshoot=1.70158):
+    """Overshoot past target then settle back — satisfying physical landing."""
+    t = t - 1
+    return t * t * ((overshoot + 1) * t + overshoot) + 1
+
+
 def frames_to_mp4(frames, output_path, fps=10):
     with tempfile.TemporaryDirectory() as tmpdir:
         print(f"Writing {len(frames)} frames to temp directory...")
@@ -405,6 +446,7 @@ def main():
     parser.add_argument("--reverse-duration", type=float, default=3.0, help="Reverse phase duration in seconds (default: 3)")
     parser.add_argument("--fade-out", type=float, default=1.0, help="Fade to black at end in seconds (default: 1)")
     parser.add_argument("--font-family", type=str, help="Google Fonts family name")
+    parser.add_argument("--audio", type=str, help="Path to audio file (mp3/wav) to mux into output")
     args = parser.parse_args()
 
     width = 9.0
@@ -429,13 +471,16 @@ def main():
         print("No checkins matched to venues.")
         sys.exit(1)
 
-    months, cumulative, monthly_totals = build_monthly_cumulative(checkins)
+    months, cumulative, monthly_totals, first_seen = build_monthly_cumulative(checkins)
     print(f"✓ {len(months)} months of data: {months[0][0]}/{months[0][1]:02d} - {months[-1][0]}/{months[-1][1]:02d}")
 
-    # Render base map first so we can filter checkins to in-bounds venues
-    print("Rendering base map at high resolution...")
+    # Render map larger than needed so rotated frames always have map content
+    # At 90° rotation on a 9:16 frame, the diagonal exceeds the short side
+    coverage = math.sqrt(width**2 + height**2) / min(width, height)
+    render_dist = int(args.distance * coverage)
+    print(f"Rendering base map at {render_dist}m (coverage factor {coverage:.2f}x)...")
     map_image, crop_xlim, crop_ylim, xlim, ylim, crs = render_map_layer(
-        theme, point, args.distance, width, height
+        theme, point, render_dist, width, height
     )
 
     # Pre-project venues
@@ -467,8 +512,20 @@ def main():
     )
 
     venue_color = theme.get("venue", theme["text"])
+    vc_rgb = mcolors.to_rgb(venue_color)
+    h, s, v = colorsys.rgb_to_hsv(*vc_rgb)
+    cool_color = colorsys.hsv_to_rgb(
+        h + (0.6 - h) * 0.5,
+        s * 0.3,
+        v * 0.5,
+    )
     min_size = 2
     max_size = 14
+
+    # Zoom range: "full view" means showing args.distance area, not the enlarged render
+    # So end zoom = coverage (cropping the enlarged map to the intended area)
+    end_zoom = coverage
+    effective_start_zoom = args.start_zoom * coverage
 
     n_forward = int(args.fps * args.forward_duration)
     n_hold = int(args.fps * args.hold)
@@ -482,10 +539,11 @@ def main():
     print("  Pre-rendering dot overlays...")
     dot_overlays = []
     dot_meta = []
-    for month in months:
+    for month_idx, month in enumerate(months):
         dots_overlay, venues_in_bounds = render_dots_overlay(
-            cumulative[month], venue_projected, venue_color,
-            min_size, max_size, max_count, xlim, ylim, width, height
+            cumulative[month], venue_projected, venue_color, cool_color,
+            min_size, max_size, max_count, xlim, ylim, width, height,
+            first_seen=first_seen, current_month_idx=month_idx,
         )
         dot_overlays.append(dots_overlay)
         year, mo = month
@@ -497,13 +555,13 @@ def main():
     prev_month_idx = -1
     combined = None
     for i in range(n_forward):
-        # Camera: smooth interpolation over all forward frames
-        t = ease_in_out(i / max(n_forward - 1, 1))
+        raw_t = i / max(n_forward - 1, 1)
+        t = ease_in_out(raw_t)
+        t_zoom = ease_out_back(raw_t)
         angle = 90.0 * (1.0 - t)  # 90° → 0°
-        zoom = args.start_zoom + (1.0 - args.start_zoom) * t  # 3x → 1x
+        zoom = effective_start_zoom + (end_zoom - effective_start_zoom) * t_zoom
 
-        # City name fades in: invisible at start, fully opaque at last forward frame
-        city_alpha = ease_in_out(i / max(n_forward - 1, 1))
+        city_alpha = t
 
         # Data: map frame index to month index
         month_idx = min(int(t * n_months), n_months - 1)
@@ -547,7 +605,7 @@ def main():
 
         if month_idx != prev_month_idx:
             combined = Image.alpha_composite(map_image.copy(), dot_overlays[month_idx])
-            map_frame_static = apply_zoom_rotate(combined, 0, 1.0, cluster_nx, cluster_ny, bg_color)
+            map_frame_static = apply_zoom_rotate(combined, 0, end_zoom, cluster_nx, cluster_ny, bg_color)
             prev_month_idx = month_idx
 
         label, total, venues_in_bounds = dot_meta[month_idx]
@@ -579,12 +637,37 @@ def main():
     # Encode
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
     print(f"Encoding MP4 at {args.fps}fps...")
-    if frames_to_mp4(frames, args.output, fps=args.fps):
-        duration = len(frames) / args.fps
-        print(f"✓ Saved to {args.output} ({len(frames)} frames, {duration:.1f}s)")
-    else:
+    if not frames_to_mp4(frames, args.output, fps=args.fps):
         print("✗ MP4 encoding failed.")
         sys.exit(1)
+
+    duration = len(frames) / args.fps
+    print(f"✓ Saved to {args.output} ({len(frames)} frames, {duration:.1f}s)")
+
+    if args.audio:
+        print(f"Muxing audio from {args.audio}...")
+        probe_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=noprint_wrappers=1:nokey=1", args.output]
+        probe = subprocess.run(probe_cmd, capture_output=True, text=True)
+        vdur = float(probe.stdout.strip())
+        fade_start = max(0, vdur - 2)
+
+        tmp_output = args.output + ".tmp.mp4"
+        mux_cmd = [
+            "ffmpeg", "-y", "-i", args.output, "-i", args.audio,
+            "-filter_complex", f"[1:a]afade=t=out:st={fade_start}:d=2[a]",
+            "-map", "0:v", "-map", "[a]",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-shortest", tmp_output,
+        ]
+        mux_result = subprocess.run(mux_cmd, capture_output=True, text=True)
+        if mux_result.returncode == 0:
+            os.replace(tmp_output, args.output)
+            print(f"✓ Audio muxed into {args.output}")
+        else:
+            print(f"⚠ Audio mux failed: {mux_result.stderr[:200]}")
+            if os.path.exists(tmp_output):
+                os.remove(tmp_output)
 
 
 if __name__ == "__main__":
