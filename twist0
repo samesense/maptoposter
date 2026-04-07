@@ -1,0 +1,6 @@
+make the checking and venue counters larger so we can read them more easily.
+remove the city name at 1st, and have it fade into existence when the twist is done.
+it should be fully visible one frame before time starts reversing.
+also make the city name, date, and counters the same color as the venue dots.
+the time reversal should happen at double the frame rate of the twist, so it if faster and not boring.
+what other suggestions do you have?

@@ -9,7 +9,7 @@ high-quality poster-ready images with roads, water features, and parks.
 
 import argparse
 import asyncio
-import csv
+import sqlite3
 import json
 import os
 import pickle
@@ -481,30 +481,23 @@ def fetch_features(point, dist, tags, name) -> GeoDataFrame | None:
         return None
 
 
-def load_venues(venues_path):
+def load_venues(db_path):
     """
-    Load venue locations from a CSV file.
-
-    The CSV must have 'latitude' and 'longitude' columns.
+    Load venue locations from a SQLite database.
 
     Args:
-        venues_path: Path to the CSV file
+        db_path: Path to the checkins.db SQLite file
 
     Returns:
         List of (lat, lon, name) tuples
     """
-    venues = []
-    with open(venues_path, "r", encoding=FILE_ENCODING) as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            try:
-                lat = float(row["latitude"])
-                lon = float(row["longitude"])
-                name = row.get("name", "")
-                venues.append((lat, lon, name))
-            except (ValueError, KeyError):
-                continue
-    print(f"✓ Loaded {len(venues)} venues from {venues_path}")
+    con = sqlite3.connect(db_path)
+    rows = con.execute(
+        "SELECT latitude, longitude, name FROM venues WHERE latitude IS NOT NULL AND longitude IS NOT NULL"
+    ).fetchall()
+    con.close()
+    venues = [(lat, lon, name or "") for lat, lon, name in rows]
+    print(f"✓ Loaded {len(venues)} venues from {db_path}")
     return venues
 
 
@@ -1001,9 +994,9 @@ Examples:
         help="Output format for the poster (default: png)",
     )
     parser.add_argument(
-        "--venues",
+        "--db",
         type=str,
-        help="Path to a CSV file with venue locations to plot as dots (must have latitude and longitude columns)",
+        help="Path to checkins.db SQLite database with venue locations to plot as dots",
     )
 
     args = parser.parse_args()
@@ -1063,11 +1056,11 @@ Examples:
 
     # Load venues if specified
     venues_data = None
-    if args.venues:
-        if not os.path.exists(args.venues):
-            print(f"Error: Venues file '{args.venues}' not found.")
+    if args.db:
+        if not os.path.exists(args.db):
+            print(f"Error: Database file '{args.db}' not found.")
             sys.exit(1)
-        venues_data = load_venues(args.venues)
+        venues_data = load_venues(args.db)
 
     # Get coordinates and generate poster
     try:

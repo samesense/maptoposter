@@ -38,6 +38,7 @@ dependencies = [
     "scipy==1.16.3",
     "shapely==2.1.2",
     "six==1.17.0",
+    "swarm-to-sqlite>=0.3.4",
     "tqdm==4.67.1",
     "tzdata==2025.3",
     "urllib3==2.6.3",
