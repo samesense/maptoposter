@@ -11,7 +11,7 @@ Phases:
 
 import argparse
 import colorsys
-import csv
+import sqlite3
 import math
 import os
 import subprocess
@@ -34,7 +34,6 @@ from shapely.geometry import Point
 
 import create_map_poster
 from create_map_poster import (
-    FILE_ENCODING,
     FONTS,
     create_gradient_fade,
     fetch_features,
@@ -52,37 +51,30 @@ REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 
 
-def load_checkin_data(checkins_path, venues_path):
-    venues = {}
-    with open(venues_path, "r", encoding=FILE_ENCODING) as f:
-        for row in csv.DictReader(f):
-            try:
-                vid = row["id"]
-                lat = float(row["latitude"])
-                lon = float(row["longitude"])
-                name = row.get("name", "")
-                venues[vid] = (lat, lon, name)
-            except (ValueError, KeyError):
-                continue
+def load_checkin_data(db_path):
+    con = sqlite3.connect(db_path)
+    rows = con.execute(
+        """
+        SELECT checkins.created, checkins.venue, venues.latitude, venues.longitude, venues.name
+        FROM checkins
+        JOIN venues ON checkins.venue = venues.id
+        WHERE checkins.created IS NOT NULL
+          AND venues.latitude IS NOT NULL
+          AND venues.longitude IS NOT NULL
+        ORDER BY checkins.created
+        """
+    ).fetchall()
+    con.close()
 
     checkins = []
-    with open(checkins_path, "r", encoding=FILE_ENCODING) as f:
-        for row in csv.DictReader(f):
-            vid = row.get("venue", "")
-            if vid not in venues:
-                continue
-            created = row.get("created", "")
-            if not created:
-                continue
-            try:
-                dt = datetime.fromisoformat(created)
-            except ValueError:
-                continue
-            lat, lon, name = venues[vid]
-            checkins.append((dt, vid, lat, lon, name))
+    for created, vid, lat, lon, name in rows:
+        try:
+            dt = datetime.fromisoformat(created)
+        except ValueError:
+            continue
+        checkins.append((dt, vid, lat, lon, name or ""))
 
-    checkins.sort(key=lambda x: x[0])
-    print(f"✓ Loaded {len(checkins)} checkins matched to {len(venues)} venues")
+    print(f"✓ Loaded {len(checkins)} checkins from {db_path}")
     return checkins
 
 
@@ -513,8 +505,7 @@ def main():
     parser = argparse.ArgumentParser(description="Twist animation: zoom+rotate checkins over time")
     parser.add_argument("--city", "-c", required=True, help="City name")
     parser.add_argument("--country", "-C", required=True, help="Country name")
-    parser.add_argument("--checkins", required=True, help="Path to checkins CSV")
-    parser.add_argument("--venues", required=True, help="Path to venues CSV")
+    parser.add_argument("--db", required=True, help="Path to checkins.db SQLite database")
     parser.add_argument("--theme", "-t", default="noir", help="Theme name")
     parser.add_argument("--distance", "-d", type=int, default=12000, help="Map radius in meters")
     parser.add_argument("--latitude", "-lat", type=float, help="Override latitude")
@@ -523,6 +514,7 @@ def main():
     parser.add_argument("--fps", type=int, default=30, help="Frames per second (default: 30)")
     parser.add_argument("--hold", type=int, default=2, help="Seconds to hold full view (default: 2)")
     parser.add_argument("--start-zoom", type=float, default=3.0, help="Initial zoom factor (default: 3.0)")
+    parser.add_argument("--end-zoom", type=float, default=1.0, help="Final zoom factor — below 1.0 zooms out further (default: 1.0)")
     parser.add_argument("--forward-duration", type=float, default=8.0, help="Forward phase duration in seconds (default: 8)")
     parser.add_argument("--reverse-duration", type=float, default=3.0, help="Reverse phase duration in seconds (default: 3)")
     parser.add_argument("--fade-out", type=float, default=1.0, help="Fade to black at end in seconds (default: 1)")
@@ -549,7 +541,7 @@ def main():
         point = get_coordinates(args.city, args.country)
 
     # Load checkin data
-    checkins = load_checkin_data(args.checkins, args.venues)
+    checkins = load_checkin_data(args.db)
     if not checkins:
         print("No checkins matched to venues.")
         sys.exit(1)
@@ -607,7 +599,8 @@ def main():
 
     # Zoom range: "full view" means showing args.distance area, not the enlarged render
     # So end zoom = coverage (cropping the enlarged map to the intended area)
-    end_zoom = coverage
+    # --end-zoom < 1.0 zooms out further than the default crop
+    end_zoom = coverage * args.end_zoom
     effective_start_zoom = args.start_zoom * coverage
 
     n_forward = int(args.fps * args.forward_duration)

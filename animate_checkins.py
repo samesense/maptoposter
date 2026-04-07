@@ -7,7 +7,7 @@ as checkin counts accumulate month by month. Outputs MP4 or GIF.
 """
 
 import argparse
-import csv
+import sqlite3
 import os
 import subprocess
 import sys
@@ -27,7 +27,6 @@ from shapely.geometry import Point
 import create_map_poster
 from create_map_poster import (
     CACHE_DIR,
-    FILE_ENCODING,
     FONTS,
     THEMES_DIR,
     create_gradient_fade,
@@ -47,42 +46,35 @@ REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 
 
-def load_checkin_data(checkins_path, venues_path):
+def load_checkin_data(db_path):
     """
-    Join checkins with venues to get timestamped lat/lon points.
+    Load checkins joined with venues from a SQLite database.
 
     Returns list of (datetime, venue_id, lat, lon, venue_name) sorted by date.
     """
-    venues = {}
-    with open(venues_path, "r", encoding=FILE_ENCODING) as f:
-        for row in csv.DictReader(f):
-            try:
-                vid = row["id"]
-                lat = float(row["latitude"])
-                lon = float(row["longitude"])
-                name = row.get("name", "")
-                venues[vid] = (lat, lon, name)
-            except (ValueError, KeyError):
-                continue
+    con = sqlite3.connect(db_path)
+    rows = con.execute(
+        """
+        SELECT checkins.created, checkins.venue, venues.latitude, venues.longitude, venues.name
+        FROM checkins
+        JOIN venues ON checkins.venue = venues.id
+        WHERE checkins.created IS NOT NULL
+          AND venues.latitude IS NOT NULL
+          AND venues.longitude IS NOT NULL
+        ORDER BY checkins.created
+        """
+    ).fetchall()
+    con.close()
 
     checkins = []
-    with open(checkins_path, "r", encoding=FILE_ENCODING) as f:
-        for row in csv.DictReader(f):
-            vid = row.get("venue", "")
-            if vid not in venues:
-                continue
-            created = row.get("created", "")
-            if not created:
-                continue
-            try:
-                dt = datetime.fromisoformat(created)
-            except ValueError:
-                continue
-            lat, lon, name = venues[vid]
-            checkins.append((dt, vid, lat, lon, name))
+    for created, vid, lat, lon, name in rows:
+        try:
+            dt = datetime.fromisoformat(created)
+        except ValueError:
+            continue
+        checkins.append((dt, vid, lat, lon, name or ""))
 
-    checkins.sort(key=lambda x: x[0])
-    print(f"✓ Loaded {len(checkins)} checkins matched to {len(venues)} venues")
+    print(f"✓ Loaded {len(checkins)} checkins from {db_path}")
     return checkins
 
 
@@ -276,8 +268,7 @@ def main():
     parser = argparse.ArgumentParser(description="Animate checkins over time on a map poster")
     parser.add_argument("--city", "-c", required=True, help="City name")
     parser.add_argument("--country", "-C", required=True, help="Country name")
-    parser.add_argument("--checkins", required=True, help="Path to checkins CSV")
-    parser.add_argument("--venues", required=True, help="Path to venues CSV")
+    parser.add_argument("--db", required=True, help="Path to checkins.db SQLite database")
     parser.add_argument("--theme", "-t", default="noir", help="Theme name (default: noir)")
     parser.add_argument("--distance", "-d", type=int, default=12000, help="Map radius in meters")
     parser.add_argument("--latitude", "-lat", type=float, help="Override latitude")
@@ -309,7 +300,7 @@ def main():
     display_country = args.country
 
     # Load and process checkin data
-    checkins = load_checkin_data(args.checkins, args.venues)
+    checkins = load_checkin_data(args.db)
     if not checkins:
         print("No checkins matched to venues.")
         sys.exit(1)
