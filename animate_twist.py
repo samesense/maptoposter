@@ -189,8 +189,11 @@ def render_map_layer(theme, point, dist, width, height):
 
 def render_dots_overlay(month_data, venue_projected, venue_color, cool_color, min_size, max_size,
                         max_count, xlim, ylim, width, height,
-                        first_seen=None, current_month_idx=0):
-    """Render venue dots with frontier tint and new-venue pulse."""
+                        first_seen=None, current_month_idx=0, brightness=0.0):
+    """Render venue dots with frontier tint and new-venue pulse.
+
+    brightness: 0.0 = normal frontier tinting, 1.0 = all dots at full venue_color/alpha.
+    """
     fig, ax = plt.subplots(figsize=(width, height))
     ax.set_position((0.0, 0.0, 1.0, 1.0))
     ax.set_xlim(xlim)
@@ -219,15 +222,23 @@ def render_dots_overlay(month_data, venue_projected, venue_color, cool_color, mi
             recency = 1.0 - age
             frequency = count / max_count
             warmth = max(recency, frequency)
-            dot_color = tuple(cc_rgb + (vc_rgb - cc_rgb) * warmth)
-            dot_alpha = 0.5 + 0.45 * warmth
+            base_color = tuple(cc_rgb + (vc_rgb - cc_rgb) * warmth)
+            base_alpha = 0.5 + 0.45 * warmth
         else:
-            dot_color = venue_color
-            dot_alpha = 0.85
+            base_color = tuple(vc_rgb)
+            base_alpha = 0.85
+
+        # Blend toward full brightness
+        if brightness > 0.0:
+            dot_color = tuple(np.array(base_color) + (vc_rgb - np.array(base_color)) * brightness)
+            dot_alpha = base_alpha + (1.0 - base_alpha) * brightness
+        else:
+            dot_color = base_color
+            dot_alpha = base_alpha
 
         # New-venue pulse: glow ring for venues first seen this month
         is_new = first_seen is not None and first_seen.get(vid) == current_month_idx
-        if is_new:
+        if is_new and brightness < 0.5:
             ax.plot(px, py, 'o', color=venue_color, markersize=size * 2.5,
                     alpha=0.25, zorder=10.5)
             ax.plot(px, py, 'o', color=venue_color, markersize=size * 1.5,
@@ -629,6 +640,18 @@ def main():
         venues_in_bounds = dot_results[month_idx][1]
         dot_meta.append((f"{year}-{mo:02d}", monthly_totals[month], venues_in_bounds))
 
+    # Pre-render bright dot overlays for reverse phase (all dots at full brightness)
+    print(f"  Pre-rendering bright dot overlays ({n_workers} workers)...")
+    bright_dot_args = [
+        (cumulative[month], venue_projected, venue_color, cool_color,
+         min_size, max_size, max_count, xlim, ylim, width, height,
+         first_seen, month_idx, 1.0)
+        for month_idx, month in enumerate(months)
+    ]
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        bright_dot_results = list(pool.map(_render_dots_worker, bright_dot_args))
+    bright_dot_overlays = [r[0] for r in bright_dot_results]
+
     # Pre-render trail overlays in parallel if --trails enabled
     trail_overlays = None
     if args.trails:
@@ -711,10 +734,50 @@ def main():
         if (i + 1) % 30 == 0 or i == n_forward - 1:
             print(f"  Forward {i+1}/{n_forward} ({label}, {angle:.1f}°, {zoom:.1f}x, city:{city_alpha:.2f})")
 
-    # === PHASE 2: Hold ===
-    hold_frame = frames[-1]
-    for _ in range(n_hold):
-        frames.append(hold_frame)
+    # === PHASE 2: Hold (brighten all dots, pulse, then stay bright) ===
+    # Split hold into: ramp up (30%), pulse (20%), settle bright (50%)
+    n_brighten = max(1, int(n_hold * 0.3))
+    n_pulse = max(1, int(n_hold * 0.2))
+    n_settle = n_hold - n_brighten - n_pulse
+
+    final_month = months[-1]
+    final_month_idx = n_months - 1
+
+    def render_hold_frame(brightness):
+        overlay, _ = render_dots_overlay(
+            cumulative[final_month], venue_projected, venue_color, cool_color,
+            min_size, max_size, max_count, xlim, ylim, width, height,
+            first_seen=first_seen, current_month_idx=final_month_idx,
+            brightness=brightness)
+        base = map_image.copy()
+        if season_tints is not None:
+            base = Image.alpha_composite(base, season_tints[final_month_idx])
+        if trail_overlays is not None:
+            base = Image.alpha_composite(base, trail_overlays[final_month_idx])
+        combined = Image.alpha_composite(base, overlay)
+        map_frame = apply_zoom_rotate(combined, 0, end_zoom, cluster_nx, cluster_ny, bg_color)
+
+        label, total, venues_in_bounds = dot_meta[final_month_idx]
+        stats_text = f"{total:,} checkins  ·  {venues_in_bounds:,} places"
+        text_overlay = render_text_overlay(theme, args.city, label, stats_text,
+                                           width, height, custom_fonts)
+        mf = map_frame.convert("RGBA")
+        return Image.alpha_composite(mf, text_overlay).convert("RGB")
+
+    print(f"  Rendering hold frames ({n_brighten} brighten + {n_pulse} pulse + {n_settle} settle)...")
+    # Ramp brightness 0 → 1
+    for i in range(n_brighten):
+        b = i / max(n_brighten - 1, 1)
+        frames.append(render_hold_frame(b))
+    # Pulse: 1.0 → dip to 0.7 → back to 1.0 (sine wave)
+    for i in range(n_pulse):
+        t = i / max(n_pulse - 1, 1)
+        b = 1.0 - 0.3 * math.sin(t * math.pi)
+        frames.append(render_hold_frame(b))
+    # Settle at full brightness
+    bright_frame = render_hold_frame(1.0)
+    for _ in range(n_settle):
+        frames.append(bright_frame)
     print(f"  Hold {n_hold} frames ({args.hold}s)")
 
     # === PHASE 3: Reverse (newest dots disappear first, camera stays at 0°/1x) ===
@@ -726,9 +789,9 @@ def main():
         frac = rev_t - int(rev_t) if month_idx > 0 else 0.0
 
         if frac > 0.001 and month_idx != month_idx_prev:
-            blended_dots = Image.blend(dot_overlays[month_idx], dot_overlays[month_idx_prev], frac)
+            blended_dots = Image.blend(bright_dot_overlays[month_idx], bright_dot_overlays[month_idx_prev], frac)
         else:
-            blended_dots = dot_overlays[month_idx]
+            blended_dots = bright_dot_overlays[month_idx]
 
         base = map_image.copy()
         if season_tints is not None:
