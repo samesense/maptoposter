@@ -79,18 +79,18 @@ python create_map_poster.py --city <city> --country <country> [options]
 | **OPTIONAL:** `--all-themes` | | Generate posters for all available themes | |
 | **OPTIONAL:** `--width` | `-W` | Image width in inches | 12 (max: 20) |
 | **OPTIONAL:** `--height` | `-H` | Image height in inches | 16 (max: 20) |
-| **OPTIONAL:** `--venues` | | Path to a CSV file with venue locations to plot as dots | |
+| **OPTIONAL:** `--db` | | Path to a SQLite database (e.g. checkins.db) with venue locations to plot as dots | |
 
 ### Venue Overlay
 
-Plot venue locations as colored dots on your map poster. The CSV file must have `latitude` and `longitude` columns. Only venues within the map bounds are plotted -- out-of-bounds venues are automatically filtered out.
+Plot venue locations as colored dots on your map poster using a SQLite database (e.g. one created by [swarm-to-sqlite](https://github.com/dogsheep/swarm-to-sqlite)). The database must have a `venues` table with `latitude` and `longitude` columns. Only venues within the map bounds are plotted -- out-of-bounds venues are automatically filtered out.
 
 ```bash
 # Plot Philly venues on a Philadelphia map (ignores venues in other cities)
-python create_map_poster.py -c "Philadelphia" -C "USA" -t midnight_blue --venues data/venues.csv
+python create_map_poster.py -c "Philadelphia" -C "USA" -t midnight_blue --db data/checkins.db
 
 # Full Manhattan with venues
-python create_map_poster.py -c "New York" -C "USA" -t noir -d 14000 -lat 40.75 -long -73.98 --venues data/venues.csv
+python create_map_poster.py -c "New York" -C "USA" -t noir -d 14000 -lat 40.75 -long -73.98 --db data/checkins.db
 ```
 
 Each theme includes a `venue` color that contrasts with the theme's palette. You can customize it by adding a `"venue"` key to any theme JSON file.
@@ -242,7 +242,9 @@ python create_map_poster.py -c "Tokyo" -C "Japan" --all-themes
 
 ## Animation
 
-Two animation scripts turn your checkin history into videos. Both require checkin and venue CSV files, and output 9:16 (Reels/Shorts) MP4 video via ffmpeg.
+Two animation scripts turn your checkin history into videos. Both read from a SQLite database (e.g. one created by [swarm-to-sqlite](https://github.com/dogsheep/swarm-to-sqlite)) and output 9:16 (Reels/Shorts) MP4 video via ffmpeg.
+
+![Philadelphia twist animation](vids/phl_twist2_neon_cyberpunk.gif)
 
 ### Checkin Animation
 
@@ -250,12 +252,12 @@ Renders a static base map, then overlays venue dots that grow as checkin counts 
 
 ```bash
 uv run ./animate_checkins.py -c "New York" -C "USA" -t noir \
-  --checkins data/checkins.csv --venues data/venues.csv
+  --db data/checkins.db
 
 # With custom center, distance, and output path
 uv run ./animate_checkins.py -c "Philadelphia" -C "USA" -t midnight_blue \
   -lat 39.95 -long -75.16 -d 8000 \
-  --checkins data/checkins.csv --venues data/venues.csv \
+  --db data/checkins.db \
   -o posters/philly_checkins.mp4
 ```
 
@@ -263,8 +265,7 @@ uv run ./animate_checkins.py -c "Philadelphia" -C "USA" -t midnight_blue \
 |--------|-------|-------------|---------|
 | `--city` | `-c` | City name (required) | |
 | `--country` | `-C` | Country name (required) | |
-| `--checkins` | | Path to checkins CSV (required) | |
-| `--venues` | | Path to venues CSV (required) | |
+| `--db` | | Path to SQLite database (required) | |
 | `--theme` | `-t` | Theme name | noir |
 | `--distance` | `-d` | Map radius in meters | 12000 |
 | `--latitude` | `-lat` | Override latitude | |
@@ -277,26 +278,27 @@ uv run ./animate_checkins.py -c "Philadelphia" -C "USA" -t midnight_blue \
 
 ### Twist Animation
 
-A cinematic variant: starts zoomed in and rotated 90° on your first cluster of checkins, then smoothly untwists and zooms out to the full city view as dots accumulate. The zoom lands with a satisfying bounce overshoot. After a hold, the dots disappear in reverse chronological order, ending with a fade to the background color.
+A cinematic variant: starts zoomed in and rotated 90° on your first cluster of checkins, then smoothly untwists and zooms out to the full city view as dots accumulate. The zoom lands with a satisfying bounce overshoot. During the hold phase, all dots brighten to full intensity — dots then disappear in reverse chronological order at full brightness, ending with a fade to the background color.
 
 Visual effects:
 - **Frontier tint**: New venues glow warm; older venues cool down unless frequently revisited
 - **New-venue pulse**: A glow ring highlights venues the first month they appear
 - **Cluster burst**: Radial glow when 3+ new venues appear near each other in the same month
 - **Smooth tweening**: Dot sizes interpolate between months instead of snapping
+- **Hold brighten**: At full zoom-out, all dots ramp to full brightness before the reverse phase
 
 ```bash
 uv run ./animate_twist.py -c "Philadelphia" -C "USA" -t neon_cyberpunk \
-  --checkins data/checkins.csv --venues data/venues.csv
+  --db data/checkins.db
 
 # With trails, season tints, and audio
 uv run ./animate_twist.py -c "Philadelphia" -C "USA" -t neon_cyberpunk \
-  --checkins data/checkins.csv --venues data/venues.csv \
+  --db data/checkins.db \
   --trails --seasons --audio music/track.mp3
 
 # Customize timing and zoom
 uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
-  --checkins data/checkins.csv --venues data/venues.csv \
+  --db data/checkins.db \
   --start-zoom 4.0 --forward-duration 10 --reverse-duration 4
 ```
 
@@ -304,8 +306,7 @@ uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
 |--------|-------|-------------|---------|
 | `--city` | `-c` | City name (required) | |
 | `--country` | `-C` | Country name (required) | |
-| `--checkins` | | Path to checkins CSV (required) | |
-| `--venues` | | Path to venues CSV (required) | |
+| `--db` | | Path to SQLite database (required) | |
 | `--theme` | `-t` | Theme name | noir |
 | `--distance` | `-d` | Map radius in meters | 12000 |
 | `--latitude` | `-lat` | Override latitude | |
@@ -314,6 +315,7 @@ uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
 | `--fps` | | Frames per second | 30 |
 | `--hold` | | Seconds to hold full view | 2 |
 | `--start-zoom` | | Initial zoom factor | 3.0 |
+| `--end-zoom` | | Final zoom factor (below 1.0 zooms out further) | 1.0 |
 | `--forward-duration` | | Forward phase duration (seconds) | 8 |
 | `--reverse-duration` | | Reverse phase duration (seconds) | 3 |
 | `--fade-out` | | Fade to background duration (seconds) | 1 |
@@ -322,11 +324,12 @@ uv run ./animate_twist.py -c "Tokyo" -C "Japan" -t japanese_ink \
 | `--trails` | | Draw lines connecting venues in visit order | |
 | `--seasons` | | Tint map by season (warm summers, cool winters) | |
 
-### CSV Format
+### Database Format
 
-**checkins.csv** must have columns: `venue` (venue ID), `created` (ISO 8601 datetime).
+The SQLite database must have `checkins` and `venues` tables, as created by [swarm-to-sqlite](https://github.com/dogsheep/swarm-to-sqlite). The key columns used are:
 
-**venues.csv** must have columns: `id`, `latitude`, `longitude`. An optional `name` column is supported.
+- **venues**: `id`, `latitude`, `longitude`, `name`
+- **checkins**: `venue` (foreign key to venues.id), `created` (ISO 8601 datetime)
 
 ### Adding Audio
 

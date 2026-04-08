@@ -111,7 +111,7 @@ def build_monthly_cumulative(checkins):
     return months, cumulative, monthly_totals, first_seen
 
 
-def find_first_cluster_center(checkins, n=10):
+def find_first_cluster_center(checkins, n=100):
     """Find the centroid of the first n checkins."""
     first = checkins[:n]
     avg_lat = sum(c[2] for c in first) / len(first)
@@ -735,10 +735,8 @@ def main():
             print(f"  Forward {i+1}/{n_forward} ({label}, {angle:.1f}°, {zoom:.1f}x, city:{city_alpha:.2f})")
 
     # === PHASE 2: Hold (brighten all dots, pulse, then stay bright) ===
-    # Split hold into: ramp up (30%), pulse (20%), settle bright (50%)
-    n_brighten = max(1, int(n_hold * 0.3))
-    n_pulse = max(1, int(n_hold * 0.2))
-    n_settle = n_hold - n_brighten - n_pulse
+    n_brighten = max(1, int(n_hold * 0.4))
+    n_settle = n_hold - n_brighten
 
     final_month = months[-1]
     final_month_idx = n_months - 1
@@ -764,17 +762,12 @@ def main():
         mf = map_frame.convert("RGBA")
         return Image.alpha_composite(mf, text_overlay).convert("RGB")
 
-    print(f"  Rendering hold frames ({n_brighten} brighten + {n_pulse} pulse + {n_settle} settle)...")
+    print(f"  Rendering hold frames ({n_brighten} brighten + {n_settle} settle)...")
     # Ramp brightness 0 → 1
     for i in range(n_brighten):
         b = i / max(n_brighten - 1, 1)
         frames.append(render_hold_frame(b))
-    # Pulse: 1.0 → dip to 0.7 → back to 1.0 (sine wave)
-    for i in range(n_pulse):
-        t = i / max(n_pulse - 1, 1)
-        b = 1.0 - 0.3 * math.sin(t * math.pi)
-        frames.append(render_hold_frame(b))
-    # Settle at full brightness
+    # Hold at full brightness
     bright_frame = render_hold_frame(1.0)
     for _ in range(n_settle):
         frames.append(bright_frame)
